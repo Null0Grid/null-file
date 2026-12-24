@@ -1,0 +1,45 @@
+name: Phosphor release
+
+# Actions → Phosphor release → Run workflow. Publishes the version written in
+# phosphor/nf as the release phosphor-<version>.
+# It must never become the repo's "latest" release: Null File Neon's updater
+# and the Null OS build both read releases/latest and expect Neon there.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    uses: ./.github/workflows/phosphor.yml
+  release:
+    needs: test
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: phosphor
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y rpm
+      - run: packaging/build.sh
+      - name: Publish
+        run: |
+          V=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' nf)
+          awk -v v="## $V" '$0==v{p=1;next} /^## /{p=0} p' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          gh release create "phosphor-$V" dist/* --latest=false --target "$GITHUB_SHA" \
+            --title "Null File Phosphor $V" --notes-file "$RUNNER_TEMP/notes.md"
+      - name: Neon is still the latest release
+        run: |
+          V=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' nf)
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          case "$latest" in phosphor-*)
+            gh release edit "phosphor-$V" --prerelease
+            echo "::error::$latest had become the latest release, so it was changed to a pre-release"; exit 1;;
+          esac
+          echo "latest is $latest"

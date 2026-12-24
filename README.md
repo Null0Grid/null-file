@@ -1,10 +1,17 @@
-# Null File
+# Null File Neon
 
 **A fast file manager for Linux, with tabs, undo and a graph of your folders.**
 
-Null File is a keyboard-friendly file manager in the Neon Lab look of **[Null Grid](https://nullgrid.dev)**, alongside Null Search, Null Notes and Null Drive. It's the default file manager in Null OS.
+Null File Neon is the graphical type of Null File: a keyboard-friendly file manager in the Neon Lab look of **[Null Grid](https://nullgrid.dev)**, alongside Null Search, Null Notes and Null Drive. It's the default file manager in Null OS.
 
 ![Grid view with thumbnails and the details panel](docs/screenshots/grid.png)
+
+## Two types of Null File
+
+Pick the one you like, the way you'd pick a desktop. Neither replaces the other, and you can install both. Both live in this repo.
+
+- **Null File Neon** (this page): windows, mouse, tabs, thumbnails, graph view and the Vault. The package and command are `null-file`.
+- **[Null File Phosphor](phosphor/)**: runs in your terminal, driven by WASD or the arrow keys. The command is `nf`. Its downloads are the [releases named Phosphor](https://github.com/Null0Grid/null-file/releases?q=phosphor).
 
 ## Features
 

@@ -7,3 +7,6 @@ allows in writing.
 Third-party components keep their own licenses, which are included where they
 are used: the IBM Plex and Silkscreen fonts (SIL Open Font License, src/fonts/),
 D3 (src/vendor/), and the Rust crates listed in src-tauri/Cargo.lock.
+
+The phosphor/ folder (Null File Phosphor) is a separate program with its own
+license, GPL-3.0-only: see phosphor/LICENSE.

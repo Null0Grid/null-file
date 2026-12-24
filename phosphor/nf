@@ -1,0 +1,1302 @@
+#!/usr/bin/env python3
+# Null File Phosphor (nf): the terminal type of Null File. Copyright (C) 2026 Null Labs
+# SPDX-License-Identifier: GPL-3.0-only
+# One file, Python standard library only.
+"""Null File Phosphor: a keyboard file manager for the terminal.
+
+usage: nf [folder]
+       nf --shell-init     print the shell function that makes Q leave you in the last folder
+       nf --version
+"""
+import curses, datetime, errno, functools, grp, json, locale, os, pwd, shlex, shutil, stat
+import subprocess, sys, threading, time, unicodedata, urllib.parse
+
+VERSION = "0.1.0"
+SHELL_INIT = '''nf() {
+  local t d
+  t=$(mktemp) || return
+  command nf --cwd-file "$t" "$@"
+  d=$(cat "$t"; printf x); d=${d%x}
+  rm -f -- "$t"
+  if [ -n "$d" ] && [ "$d" != "$PWD" ]; then cd -- "$d"; fi
+}'''
+HELP = [
+    ("W S  or  Up Down", "move the selection"),
+    ("Enter, D or Right", "enter folder / open file"),
+    ("A, Left, Backspace", "back up one folder"),
+    ("PgUp PgDn Home End", "jump"),
+    ("Tab", "read the preview: W S scroll, Tab or A goes back"),
+    ("J  K", "scroll the preview from the list"),
+    ("P", "pictures and video on / off"),
+    ("~", "go to your home folder"),
+    ("/", "find in this folder (Esc clears)"),
+    ("Space", "select / unselect"),
+    ("C  X  V", "copy, cut, paste"),
+    ("R", "rename"),
+    ("N", "new folder"),
+    ("Del", "move to Trash"),
+    (".", "show / hide hidden files"),
+    ("O", "sort by name, size, date"),
+    ("Esc", "clear find and selection, stop a copy"),
+    ("Q", "quit"),
+]
+SORTS = ("name", "size", "date")
+PREVIEW_BYTES = 32768                              # read when you land on a file
+READ_BYTES = 20 << 20                              # read when you scroll into it
+MEDIA_FPS = 10
+PICTURES = {"png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "avif", "ico"}
+VIDEOS = {"mp4", "m4v", "mov", "mkv", "webm", "avi", "mpg", "mpeg", "ts", "m2ts", "flv", "ogv", "wmv", "3gp", "gif"}
+# Only real picture and video containers. Playlists could point at other files or the network.
+FORMATS = ("png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe,mjpeg,apng,ico,gif,mov,mp4,matroska,webm,avi,"
+           "mpeg,mpegts,mpegvideo,flv,ogg,asf")
+MAGIC = ((b"\x7fELF", "compiled program"), (b"MZ", "Windows program"), (b"PK\x03\x04", "zip archive"),
+         (b"\x1f\x8b", "gzip archive"), (b"\xfd7zXZ", "xz archive"), (b"%PDF", "PDF document"),
+         (b"ID3", "audio"), (b"fLaC", "audio"), (b"SQLite format 3", "database"))
+# Some terminals (often over SSH) send these keys in a style that doesn't match TERM.
+ESCAPES = {seq: key for key, seqs in {
+    curses.KEY_UP: "[A OA", curses.KEY_DOWN: "[B OB", curses.KEY_RIGHT: "[C OC", curses.KEY_LEFT: "[D OD",
+    curses.KEY_HOME: "[H OH [1~ [7~", curses.KEY_END: "[F OF [4~ [8~", curses.KEY_DC: "[3~",
+    curses.KEY_PPAGE: "[5~", curses.KEY_NPAGE: "[6~", curses.KEY_ENTER: "OM"}.items() for seq in seqs.split()}
+
+
+# ---------- text ----------
+def clean(s):
+    """Make any file name safe to draw: no control characters or broken bytes."""
+    return "".join(c if c.isprintable() else "?" for c in s)
+
+def cwidth(c):
+    if unicodedata.combining(c):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+def width(s):
+    return sum(map(cwidth, s))
+
+def fit(s, w):
+    """Cut s to w columns, ending in ~ when shortened."""
+    if w <= 0:
+        return ""
+    if width(s) <= w:
+        return s
+    out, n = [], 0
+    for c in s:
+        if n + cwidth(c) > w - 1:
+            break
+        out.append(c)
+        n += cwidth(c)
+    return "".join(out) + "~"
+
+def fit_left(s, w):
+    """Like fit, but keeps the end (for paths)."""
+    if width(s) <= w:
+        return s
+    while s and width(s) > w - 1:
+        s = s[1:]
+    return "~" + s if w > 0 else ""
+
+def human(n):
+    for u in ("B", "K", "M", "G", "T"):
+        if n < 1024 or u == "T":
+            return f"{n:.0f}{u}" if u == "B" or n >= 100 else f"{n:.1f}{u}"
+        n /= 1024
+
+def when(t):
+    try:
+        return datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")
+    except (ValueError, OSError, OverflowError):
+        return "?"
+
+def tilde(p):
+    home = os.path.expanduser("~")
+    if p == home:
+        return "~/"
+    if home != "/" and p.startswith(home + "/"):
+        p = "~" + p[len(home):]
+    return p if p.endswith("/") else p + "/"
+
+
+# ---------- files ----------
+class Entry:
+    def __init__(self, path, name):
+        self.name, self.path = name, os.path.join(path, name)
+        self.lst = os.lstat(self.path)
+        self.link = stat.S_ISLNK(self.lst.st_mode)
+        self.st = self.lst
+        if self.link:
+            try:
+                self.st = os.stat(self.path)
+            except OSError:
+                pass
+        self.dir = stat.S_ISDIR(self.st.st_mode)
+        self.locked = self.dir and not os.access(self.path, os.R_OK | os.X_OK)
+
+    @property
+    def label(self):
+        return clean(self.name) + ("@" if self.link else "") + ("/" if self.dir else "")
+
+def listing(path, hidden=False, sort="name"):
+    out = []
+    for n in os.listdir(path):
+        if n.startswith(".") and not hidden:
+            continue
+        try:
+            out.append(Entry(path, n))
+        except OSError:
+            pass                                   # vanished while reading
+    out.sort(key=lambda e: (e.name.casefold(), e.name))
+    if sort == "size":
+        out.sort(key=lambda e: 0 if e.dir else -e.st.st_size)
+    elif sort == "date":
+        out.sort(key=lambda e: -e.st.st_mtime)
+    out.sort(key=lambda e: not e.dir)
+    return out
+
+def read_text(path):
+    """First part of a text file, or None if it's binary, special or unreadable."""
+    data = read_head(path, PREVIEW_BYTES)
+    if data is None or b"\0" in data:
+        return None
+    text = data.decode("utf-8", "replace")
+    if text.count("\ufffd") > max(2, len(text) // 50):
+        return None
+    return text
+
+
+class View:
+    """What the preview box shows: a list of lines, a raw view of a binary file, or a picture or video."""
+
+    def __init__(self, entry, kind, lines=(), data=b"", full=True, note=""):
+        self.entry, self.kind, self.lines, self.data = entry, kind, lines, data
+        self.full, self.note = full, note
+        self.top, self.sub = 0, 0                  # first line shown, and how far into it when it's wrapped
+        self.per = 8                               # bytes on each line of the raw view
+        self.wrapped = {}
+
+    def __bool__(self):
+        return True                                # even with no lines, such as a picture
+
+    def __len__(self):
+        return -(-len(self.data) // self.per) if self.kind == "raw" else len(self.lines)
+
+    def load_all(self):
+        """Read the rest of a long file, once it's being scrolled."""
+        if self.full:
+            return
+        data = read_head(self.entry.path, READ_BYTES) or b""
+        if self.kind == "raw":
+            self.data = data
+        else:
+            self.lines = split_lines(data)
+        self.full, self.wrapped = True, {}
+        if len(data) >= READ_BYTES:
+            self.note = f"first {human(READ_BYTES)}"
+
+    def gutter(self, w):
+        return len(str(max(99, len(self)))) + 1 if self.kind == "text" and w >= 24 else 0
+
+    def rows(self, i, w):
+        """Line i cut into pieces that fit w columns: [(text, color name)]."""
+        if self.kind == "raw":
+            c = self.data[i * self.per:(i + 1) * self.per]
+            hx = c.hex(" ").ljust(self.per * 3 - 1)
+            return [(f"{i * self.per:06x} {hx} " + "".join(chr(b) if 32 <= b < 127 else "." for b in c), "")]
+        if self.kind == "dir":
+            return [(fit(self.lines[i][0], w), self.lines[i][1])]
+        if (i, w) not in self.wrapped:
+            if len(self.wrapped) > 2000:
+                self.wrapped.clear()
+            self.wrapped[i, w] = [(p, "") for p in wrap(clean(self.lines[i].expandtabs(4)), w - self.gutter(w))]
+        return self.wrapped[i, w]
+
+    def page(self, w, h):
+        """The h rows on screen: [(line number, piece number, text, color name)]."""
+        out, i, j = [], self.top, self.sub
+        while len(out) < h and i < len(self):
+            for n, (t, c) in enumerate(self.rows(i, w)[j:], j):
+                out.append((i, n, t, c))
+            i, j = i + 1, 0
+        return out[:h]
+
+    def more(self, w, h):
+        """True when there's something below the last row on screen."""
+        p = self.page(w, h)
+        if len(p) < h or not p:
+            return False
+        i, n = p[-1][:2]
+        return not self.full or i < len(self) - 1 or n < len(self.rows(i, w)) - 1
+
+    def scroll(self, n, w, h):
+        self.load_all()
+        self.top = min(self.top, max(0, len(self) - 1))
+        for _ in range(abs(n)):
+            if n > 0:
+                if not self.more(w, h):
+                    break
+                self.sub += 1
+                if self.sub >= len(self.rows(self.top, w)):
+                    self.top, self.sub = self.top + 1, 0
+            elif self.sub:
+                self.sub -= 1
+            elif self.top:
+                self.top -= 1
+                self.sub = len(self.rows(self.top, w)) - 1
+            else:
+                break
+
+    def end(self, w, h):
+        self.load_all()
+        if len(self):
+            self.top = len(self) - 1
+            self.sub = len(self.rows(self.top, w)) - 1
+            self.scroll(1 - h, w, h)
+
+def wrap(s, w):
+    w = max(1, w)
+    if s.isascii():
+        return [s[i:i + w] for i in range(0, len(s), w)] or [""]
+    out, cur, n = [], [], 0
+    for c in s:
+        k = cwidth(c)
+        if n + k > w and cur:
+            out.append("".join(cur))
+            cur, n = [], 0
+        cur.append(c)
+        n += k
+    return out + ["".join(cur)]
+
+def read_head(path, size):
+    """Up to size bytes of a regular file, or None. Never waits on pipes or devices."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with open(fd, "rb") as f:
+            return f.read(size) if stat.S_ISREG(os.fstat(fd).st_mode) else None
+    except OSError:
+        return None
+
+def split_lines(data):
+    lines = [l.rstrip("\r") for l in data.decode("utf-8", "replace").split("\n")]
+    return lines[:-1] if len(lines) > 1 and not lines[-1] else lines
+
+
+class Media(threading.Thread):
+    """Turns a picture or video into small frames with ffmpeg. The screen shows the newest one."""
+
+    def __init__(self, path, w, h, video):
+        super().__init__(daemon=True)
+        self.path, self.w, self.h, self.video = path, w, h, video
+        self.frame, self.info, self.error, self.dead = None, "", "", False
+        self.proc, self.lock = None, threading.Lock()
+
+    def spawn(self, cmd):
+        # The file is handed over already open, so its name can't be misread as an option, pattern or address.
+        with self.lock:
+            if self.dead:
+                return None
+            fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                self.proc = subprocess.Popen(cmd, stdin=fd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                             start_new_session=True)
+            finally:
+                os.close(fd)
+            return self.proc
+
+    def run(self):
+        try:
+            src = ["-protocol_whitelist", "file", "-format_whitelist", FORMATS]
+            if shutil.which("ffprobe"):
+                p = self.spawn(["ffprobe", "-v", "error", *src, "-select_streams", "v:0", "-show_entries",
+                                "stream=width,height:format=duration", "-of", "json", "file:/dev/stdin"])
+                if p:
+                    with p:
+                        got = json.loads(p.stdout.read() or b"{}")
+                    v = (got.get("streams") or [{}])[0]
+                    if v.get("width"):
+                        self.info = f"{v['width']}x{v['height']}"
+                    if self.video and got.get("format", {}).get("duration"):
+                        t = int(float(got["format"]["duration"]))
+                        self.info += f"  {t // 60}:{t % 60:02}"
+            size = f"{self.w}:{self.h}"
+            # a quarter of a character is twice as tall as it's wide, so squash the height by half
+            shape = (f"scale={self.w}:{self.h * 2}:force_original_aspect_ratio=decrease:flags=area,"
+                     f"scale=iw:max(1\\,trunc(ih/2)):flags=area,format=rgba,"
+                     f"pad={size}:(ow-iw)/2:0:color=black@0")
+            p = self.spawn(["ffmpeg", "-nostdin", "-v", "error", "-threads", "2", *src,
+                            *(["-re", "-stream_loop", "-1"] if self.video else []), "-i", "file:/dev/stdin",
+                            "-map", "0:v:0", "-vf", (f"fps={MEDIA_FPS}," if self.video else "") + shape,
+                            *([] if self.video else ["-frames:v", "1"]), "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"])
+            if p:
+                with p:
+                    while len(data := p.stdout.read(self.w * self.h * 4)) == self.w * self.h * 4:
+                        self.frame = data
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass
+        if not self.frame:
+            self.error = "this file can't be shown"
+
+    def stop(self):
+        with self.lock:
+            self.dead = True
+            if self.proc and self.proc.poll() is None:
+                self.proc.kill()
+
+@functools.lru_cache(maxsize=65536)
+def color_code(rgb, rich):
+    if rich:
+        return f"2;{rgb[0]};{rgb[1]};{rgb[2]}"
+    lo, hi = min(rgb), max(rgb)
+    if hi - lo < 12 and 8 <= lo <= 238:
+        return f"5;{232 + (sum(rgb) // 3 - 8) // 10}"
+    a, b, c = (0 if v < 48 else 1 if v < 115 else (v - 35) // 40 for v in rgb)
+    return f"5;{16 + 36 * a + 6 * b + c}"
+
+QUADS = " \u2597\u2596\u2584\u259d\u2590\u259e\u259f\u2598\u259a\u258c\u2599\u2580\u259c\u259b\u2588"   # which quarters are filled
+
+def paint_rows(frame, w, h, rich):
+    """A frame as terminal text. Each character stands for 2x2 pixels, drawn with the two colors that fit best."""
+    out = []
+    for y in range(0, h, 2):
+        a, b = frame[y * w * 4:(y + 1) * w * 4], frame[(y + 1) * w * 4:(y + 2) * w * 4]
+        row, last = [], None
+        for x in range(0, w * 4, 8):
+            px = (a[x:x + 4], a[x + 4:x + 8], b[x:x + 4], b[x + 4:x + 8])
+            seen = [p for p in px if p[3] > 127]
+            if not seen:
+                style, ch = "0", " "
+            else:
+                lum = [2 * p[0] + 5 * p[1] + p[2] for p in px]
+                if len(seen) < 4:                  # the edge of a see-through picture
+                    on = [p[3] > 127 for p in px]
+                else:
+                    lo, hi = min(lum), max(lum)
+                    on = [v * 2 > lo + hi for v in lum] if hi - lo > 40 else [True] * 4
+                fg = [p for p, o in zip(px, on) if o]
+                bg = [p for p, o in zip(px, on) if not o] if len(seen) == 4 else []
+                ch = QUADS[on[0] * 8 + on[1] * 4 + on[2] * 2 + on[3]]
+                style = f"0;38;{mix(fg, rich)}" + (f";48;{mix(bg, rich)}" if bg else "")
+            if style != last:
+                row.append(f"\x1b[{style}m")
+                last = style
+            row.append(ch)
+        out.append("".join(row) + "\x1b[0m")
+    return out
+
+def mix(px, rich):
+    n = len(px)
+    return color_code((sum(p[0] for p in px) // n, sum(p[1] for p in px) // n, sum(p[2] for p in px) // n), rich)
+
+def paint_halves(frame, w, h, rich):
+    """Like paint_rows, but only with half blocks: the text console's font has no quarters."""
+    out = []
+    for y in range(0, h, 2):
+        row = []
+        for x in range(0, w, 2):
+            up, dn = (frame[k:k + 4] + frame[k + 4:k + 8] for k in ((y * w + x) * 4, ((y + 1) * w + x) * 4))
+            row.append(f"\x1b[0;38;{mix((up[:4], up[4:]), rich)};48;{mix((dn[:4], dn[4:]), rich)}m\u2580"
+                       if up[3] > 127 and dn[3] > 127 else "\x1b[0m ")
+        out.append("".join(row) + "\x1b[0m")
+    return out
+
+
+def free_name(folder, name):
+    """name, or 'name (1).ext' and so on if it's taken."""
+    if not os.path.lexists(os.path.join(folder, name)):
+        return name
+    base, ext = os.path.splitext(name)
+    i = 1
+    while os.path.lexists(os.path.join(folder, f"{base} ({i}){ext}")):
+        i += 1
+    return f"{base} ({i}){ext}"
+
+def inside(path, folder):
+    """True if path is folder, or somewhere below it."""
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+def remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.remove(path)
+
+class Cancelled(Exception):
+    pass
+
+class Job(threading.Thread):
+    """Copy, move or trash in the background so the screen never freezes.
+    Copies are written under a temporary name and renamed when complete."""
+
+    def __init__(self, kind, paths, dest=None):
+        super().__init__(daemon=True)
+        self.kind, self.paths, self.dest = kind, paths, dest
+        self.stop, self.done, self.finished = False, 0, False
+        self.bytes, self.errors, self.last = 0, [], None
+
+    def status(self):
+        verb = {"copy": "copying", "move": "moving", "trash": "moving to Trash"}[self.kind]
+        size = f"  {human(self.bytes)}" if self.bytes else ""
+        return f"{verb} {self.done + 1}/{len(self.paths)}{size}  (Esc stops)"
+
+    def copy_file(self, src, dst, follow_symlinks=True):
+        if os.path.islink(src):
+            os.symlink(os.readlink(src), dst)
+            return dst
+        fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK)
+        with open(fd, "rb") as a:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(errno.EINVAL, "special file, can't be copied", src)
+            with open(dst, "xb") as b:
+                while chunk := a.read(1 << 20):
+                    if self.stop:
+                        raise Cancelled
+                    b.write(chunk)
+                    self.bytes += len(chunk)
+        shutil.copystat(src, dst)
+        return dst
+
+    def copy(self, src, folder, name=None):
+        name = name or os.path.basename(src)
+        tmp = os.path.join(folder, f".nf-part-{os.getpid()}-{self.done}")
+        try:
+            if os.path.isdir(src) and not os.path.islink(src):
+                shutil.copytree(src, tmp, symlinks=True, copy_function=self.copy_file)
+            else:
+                self.copy_file(src, tmp)
+            final = os.path.join(folder, free_name(folder, name))
+            os.rename(tmp, final)
+            return final
+        except BaseException:
+            if os.path.lexists(tmp):
+                try:
+                    remove(tmp)
+                except OSError:
+                    pass
+            raise
+
+    def move(self, src, folder, name=None):
+        final = os.path.join(folder, free_name(folder, name or os.path.basename(src)))
+        try:
+            os.rename(src, final)
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+            final = self.copy(src, folder, name)   # other disk: copy everything, then delete
+            remove(src)
+        return final
+
+    def trash(self, src):
+        """freedesktop.org Trash, the same one Null File and other desktop apps use."""
+        root = trash_dir()
+        if inside(root, src) and not os.path.islink(src):
+            raise OSError(errno.EPERM, "the Trash is inside this folder", src)
+        if inside(os.path.dirname(src), root):
+            raise OSError(errno.EPERM, "already in the Trash", src)
+        files, info = os.path.join(root, "files"), os.path.join(root, "info")
+        os.makedirs(files, mode=0o700, exist_ok=True)
+        os.makedirs(info, mode=0o700, exist_ok=True)
+        base, ext = os.path.splitext(os.path.basename(src))
+        i = 0
+        while True:
+            name = f"{base}{f' ({i})' if i else ''}{ext}"
+            i += 1
+            if os.path.lexists(os.path.join(files, name)):
+                continue
+            record = os.path.join(info, name + ".trashinfo")
+            try:
+                f = open(record, "x")              # creating it reserves the name
+                break
+            except FileExistsError:
+                continue
+        try:
+            with f:
+                f.write("[Trash Info]\nPath=" + urllib.parse.quote(os.fsencode(src)) +
+                        "\nDeletionDate=" + datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S") + "\n")
+            self.move(src, files, name)
+        except BaseException:
+            if not os.path.lexists(os.path.join(files, name)):
+                os.remove(record)
+            raise
+
+    def one(self, src):
+        if self.kind == "trash":
+            self.trash(src)
+            return
+        real_dir = os.path.isdir(src) and not os.path.islink(src)
+        if real_dir and inside(self.dest, src):
+            raise OSError(errno.EINVAL, "can't put a folder inside itself", src)
+        if self.kind == "copy":
+            self.last = self.copy(src, self.dest)
+        elif os.path.realpath(os.path.dirname(src)) != os.path.realpath(self.dest):
+            self.last = self.move(src, self.dest)
+
+    def run(self):
+        for p in self.paths:
+            if self.stop:
+                break
+            try:
+                self.one(p)
+            except Cancelled:
+                break
+            except shutil.Error as e:
+                first = e.args[0][0] if e.args and e.args[0] else ("", "", "failed")
+                self.errors.append(f"{clean(os.path.basename(p))}: {clean(str(first[2]))}")
+            except Exception as e:
+                self.errors.append(f"{clean(os.path.basename(p))}: {getattr(e, 'strerror', None) or e}")
+            self.done += 1
+        self.finished = True
+
+    def result(self):
+        if self.errors:
+            more = f"  (+{len(self.errors) - 1} more)" if len(self.errors) > 1 else ""
+            return self.errors[0] + more, True
+        if self.stop and self.done < len(self.paths):
+            return f"stopped after {self.done} of {len(self.paths)}", True
+        verb = {"copy": "copied", "move": "moved", "trash": "moved to Trash:"}[self.kind]
+        return f"{verb} {self.done} item{'s' * (self.done != 1)}", False
+
+def trash_dir():
+    data = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+    return os.path.join(data, "Trash")
+
+
+# ---------- app ----------
+class App:
+    def __init__(self, scr, path):
+        self.scr, self.cwd = scr, path
+        self.hidden, self.sort = False, "name"
+        self.all, self.items, self.cur, self.top = [], [], 0, 0
+        self.find, self.marked = "", set()
+        self.clip, self.job = None, None
+        self.msg, self.bad = "", False
+        self.prompt = None                         # (label, text, cursor)
+        self.memory, self.stamp = {}, None
+        self.view, self.view_key = None, None      # what the preview box shows
+        self.reading, self.pane = False, (1, 1)    # reading: the keys scroll the preview
+        self.media, self.media_on, self.landed = None, True, 0.0
+        self.area = None
+        self.painted, self.painted_rows = None, []  # the picture on screen, drawn past curses
+        self.colors()
+        curses.curs_set(0) if curses.tigetstr("civis") else None
+        self.load()
+
+    def colors(self):
+        self.c = dict.fromkeys(("dir", "mark", "ok", "bad"), 0)
+        self.c["dim"] = curses.A_DIM
+        if os.environ.get("NO_COLOR") or not curses.has_colors():
+            self.c["mark"] = curses.A_BOLD
+            return
+        curses.use_default_colors()
+        rich = curses.COLORS >= 256                # Neon Lab: cyan, pink, green
+        table = {"dir": (51, curses.COLOR_CYAN), "mark": (198, curses.COLOR_MAGENTA),
+                 "ok": (84, curses.COLOR_GREEN), "bad": (203, curses.COLOR_RED)}
+        if rich:
+            table["dim"] = (244, 0)
+        for i, (k, (hi, lo)) in enumerate(table.items(), 1):
+            curses.init_pair(i, hi if rich else lo, -1)
+            self.c[k] = curses.color_pair(i)
+
+    # --- state ---
+    def say(self, text, bad=False):
+        self.msg, self.bad = text, bad
+
+    @property
+    def here(self):
+        return self.items[self.cur] if self.items else None
+
+    def load(self, focus=None):
+        """Read the folder again, keeping the same file selected."""
+        if focus is None and self.here:
+            focus = self.here.name
+        while True:
+            try:
+                self.stamp = os.stat(self.cwd).st_mtime_ns
+                self.all = listing(self.cwd, self.hidden, self.sort)
+                break
+            except OSError as e:
+                if self.cwd == "/":
+                    self.all = []
+                    break
+                self.say(f"{tilde(clean(self.cwd))}: {e.strerror}", True)
+                self.cwd = os.path.dirname(self.cwd)
+        present = {e.path for e in self.all}
+        self.marked &= present
+        if self.view and self.view.kind == "dir":
+            self.view_key = None                   # its contents may have changed
+        self.apply_find(focus)
+
+    def apply_find(self, focus=None):
+        q = self.find.casefold()
+        self.items = [e for e in self.all if q in e.name.casefold()]
+        self.cur = min(self.cur, max(0, len(self.items) - 1))
+        for i, e in enumerate(self.items):
+            if e.name == focus:
+                self.cur = i
+                break
+
+    def go(self, path, focus=None):
+        try:
+            os.listdir(path)
+        except OSError as e:
+            return self.say(f"{clean(os.path.basename(path)) or '/'}: {e.strerror}", True)
+        if self.here:
+            self.memory[self.cwd] = self.here.name
+        self.cwd, self.find, self.marked = path, "", set()
+        self.cur = self.top = 0
+        self.load(focus or self.memory.get(path, ""))
+
+    def up(self):
+        if self.cwd != "/":
+            self.go(os.path.dirname(self.cwd), os.path.basename(self.cwd))
+
+    def targets(self):
+        if self.marked:
+            return [e.path for e in self.all if e.path in self.marked]
+        return [self.here.path] if self.here else []
+
+    # --- opening files ---
+    def open(self):
+        e = self.here
+        if not e:
+            return
+        if e.dir:
+            return self.go(e.path)
+        if not stat.S_ISREG(e.st.st_mode):
+            return self.say("broken link" if e.link else "special file, can't be opened", True)
+        if not os.access(e.path, os.R_OK):
+            return self.say(f"{clean(e.name)}: Permission denied", True)
+        if e.st.st_size == 0 or read_text(e.path) is not None:
+            return self.edit(e.path)
+        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            return self.say("not a text file, and there's no desktop here to open it", True)
+        if not shutil.which("xdg-open"):
+            return self.say("xdg-open isn't installed", True)
+        subprocess.Popen(["xdg-open", e.path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        self.say(f"opening {clean(e.name)}")
+
+    def edit(self, path):
+        try:
+            cmd = shlex.split(os.environ.get("VISUAL") or os.environ.get("EDITOR") or "")
+        except ValueError:
+            cmd = []
+        if not cmd or not shutil.which(cmd[0]):
+            found = next((x for x in ("nvim", "vim", "nano", "vi", "less") if shutil.which(x)), None)
+            if not found:
+                return self.say("no text editor found (set EDITOR)", True)
+            cmd = [found]
+        self.stop_media()
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            subprocess.run(cmd + [path], cwd=self.cwd)
+        except OSError as e:
+            self.say(f"{cmd[0]}: {e.strerror}", True)
+        curses.reset_prog_mode()
+        self.scr.clear()
+        self.painted = None
+        self.load()
+
+    # --- file actions ---
+    def start(self, job):
+        self.job = job
+        self.marked = set()
+        job.start()
+
+    def paste(self):
+        if not self.clip:
+            return self.say("nothing to paste: press C or X on a file first", True)
+        kind, paths = self.clip
+        if kind == "move":
+            self.clip = None
+        self.start(Job(kind, paths, self.cwd))
+
+    def rename(self):
+        e = self.here
+        if not e:
+            return
+        name = self.ask("rename to: ", e.name)
+        if name is None or name == e.name:
+            return
+        dst = os.path.join(self.cwd, name)
+        if self.bad_name(name):
+            return
+        if os.path.lexists(dst):
+            return self.say(f"{clean(name)} already exists", True)
+        try:
+            os.rename(e.path, dst)
+        except OSError as err:
+            return self.say(f"rename failed: {err.strerror}", True)
+        self.load(name)
+        self.say(f"renamed to {clean(name)}")
+
+    def new_folder(self):
+        name = self.ask("new folder: ", "")
+        if name is None or self.bad_name(name):
+            return
+        try:
+            os.mkdir(os.path.join(self.cwd, name))
+        except OSError as e:
+            return self.say(f"{clean(name)}: {e.strerror}", True)
+        self.find = ""
+        self.load(name)
+        self.say(f"made {clean(name)}/")
+
+    def bad_name(self, name):
+        if not name or name in (".", "..") or "/" in name or "\0" in name:
+            self.say("that name can't be used", True)
+            return True
+        return False
+
+    def trash(self):
+        t = self.targets()
+        if not t:
+            return
+        what = clean(os.path.basename(t[0])) if len(t) == 1 else f"{len(t)} items"
+        self.prompt = (f"move {what} to Trash? (y/n) ", "", 0)
+        while True:
+            k = self.key()
+            if k is not None:
+                break
+        self.prompt = None
+        if k in ("y", "Y"):
+            self.start(Job("trash", t))
+        else:
+            self.say("kept")
+
+    # --- drawing ---
+    def put(self, y, x, s, attr=0, w=None):
+        h, full = self.scr.getmaxyx()
+        if 0 <= y < h and 0 <= x < full:
+            room = full - x - (y == h - 1)         # the very last cell can't be written
+            s = fit(s, min(room, w) if w is not None else room)
+            try:
+                self.scr.addstr(y, x, s, attr)
+            except curses.error:
+                pass
+
+    def can_paint(self):
+        """Why pictures can't be shown here, or None when they can."""
+        if not self.media_on:
+            return "pictures and video are off (P turns them on)"
+        if not shutil.which("ffmpeg"):
+            return "install ffmpeg to see it here"
+        if os.environ.get("NO_COLOR") or "utf" not in (locale.nl_langinfo(locale.CODESET) or "").lower():
+            return "this terminal can't show pictures"
+        if curses.COLORS < 256 and not os.environ.get("TERM", "").startswith("linux"):
+            return "this terminal has too few colors for pictures"
+        return None
+
+    def look(self, e):
+        """Decide how to preview e."""
+        if e.dir:
+            try:
+                sub = listing(e.path, self.hidden, self.sort)
+            except OSError as err:
+                return View(e, "note", note=err.strerror)
+            d = sum(x.dir for x in sub)
+            return View(e, "dir", [(x.label, "dir" if x.dir else "") for x in sub],
+                        note=f"{len(sub)} item{'s' * (len(sub) != 1)}: {d}d {len(sub) - d}f")
+        if not stat.S_ISREG(e.st.st_mode):
+            return View(e, "note", note="broken link" if e.link else "special file")
+        if not os.access(e.path, os.R_OK):
+            return View(e, "note", note="Permission denied")
+        size = e.st.st_size
+        if read_text(e.path) is not None:
+            v = View(e, "text", full=size <= PREVIEW_BYTES)
+            v.lines = split_lines(read_head(e.path, PREVIEW_BYTES) or b"") if size else []
+            if size <= 1 << 20:
+                v.load_all()                       # small enough to know its length right away
+            return v
+        ext = os.path.splitext(e.name)[1][1:].lower()
+        if ext in PICTURES or ext in VIDEOS:
+            why = self.can_paint()
+            return View(e, "note", note=why) if why else View(e, "video" if ext in VIDEOS else "picture")
+        data = read_head(e.path, PREVIEW_BYTES) or b""
+        return View(e, "raw", data=data, full=size <= PREVIEW_BYTES,
+                    note=next((n for m, n in MAGIC if data.startswith(m)), "binary file"))
+
+    def stop_media(self):
+        if self.media:
+            self.media.stop()
+            self.media = None
+
+    def sync_view(self):
+        """Point the preview at the selected file."""
+        e = self.here
+        key = (e.path, e.st.st_mtime_ns, e.st.st_size, self.hidden, self.sort, self.media_on) if e else None
+        if key == self.view_key:
+            return
+        old, self.view_key = self.view, key
+        self.stop_media()
+        self.landed = time.monotonic()
+        self.view = self.look(e) if e else None
+        if old and e and old.entry.path == e.path and old.kind == self.view.kind:
+            if not old.full or old.top:            # the file changed while being read: stay in place
+                self.view.load_all()
+            self.view.top, self.view.sub = min(old.top, max(0, len(self.view) - 1)), 0
+        else:
+            self.reading = False
+
+    def put_view(self, y, x, w, h):
+        """Draw the preview's contents. Returns the info line."""
+        v = self.view
+        dim = self.c["dim"]
+        self.pane = (w, h)
+        size = "" if v.entry.dir else human(v.entry.st.st_size)
+        if v.kind in ("picture", "video"):
+            m, shape = self.media, (w * 2, h * 2)
+            if m and (m.w, m.h) != shape:
+                self.stop_media()
+                m = None
+            if not m:
+                if time.monotonic() - self.landed < 0.15:
+                    return size                    # don't start while you're just passing by
+                m = self.media = Media(v.entry.path, *shape, v.kind == "video")
+                m.start()
+            if m.error or not m.frame:
+                self.put(y, x, m.error or "loading...", dim, w)
+            return f"{size}  {m.info}".rstrip()
+        if v.kind == "note":
+            self.put(y, x, v.note, dim, w)
+            return size
+        if v.kind == "raw":
+            v.per = 16 if w >= 71 else 8 if w >= 39 else 4
+            v.top = min(v.top, max(0, len(v) - 1))
+        page, g = v.page(w, h), v.gutter(w)
+        for i, (line, piece, text, color) in enumerate(page):
+            if g:
+                self.put(y + i, x, "" if piece else str(line + 1).rjust(g - 1), dim)
+            self.put(y + i, x + g, text, self.c.get(color, 0), w - g)
+        if v.kind == "dir":
+            return v.note
+        if v.kind == "raw":
+            return f"{size}  {v.note}, raw view"
+        if not page:
+            return f"{size}  empty"
+        a, b = page[0][0] + 1, page[-1][0] + 1
+        of = f"of {len(v)}" if v.full else "of many"
+        return f"{size}  lines {a}-{b} {of}" + (f" ({v.note})" if v.note else "")
+
+    def paint(self, area):
+        """Put the newest picture or video frame on screen, over the blank area curses left for it."""
+        m = self.media
+        if not area or not m or not m.frame or m.frame is self.painted:
+            return
+        y, x, w, h = area
+        console = os.environ.get("TERM", "").startswith("linux")
+        rich = console or os.environ.get("COLORTERM") in ("truecolor", "24bit")
+        rows = (paint_halves if console else paint_rows)(m.frame, m.w, m.h, rich)
+        old = self.painted_rows if self.painted else []
+        out = [f"\x1b[{y + i + 1};{x + 1}H{r}" for i, r in enumerate(rows) if i >= len(old) or old[i] != r]
+        self.painted, self.painted_rows = m.frame, rows
+        data = ("\x1b7" + "".join(out) + "\x1b8").encode()
+        while data:
+            data = data[os.write(1, data):]
+
+    def unpaint(self):
+        """Curses doesn't know about the picture, so have it redraw the whole screen."""
+        if self.painted:
+            self.painted = None
+            self.scr.redrawwin()
+
+    def draw(self):
+        s = self.scr
+        s.erase()
+        h, w = s.getmaxyx()
+        dim = self.c["dim"]
+        if h < 6 or w < 24:
+            self.unpaint()
+            self.put(0, 0, "window too small")
+            return s.refresh()
+
+        # header
+        d = sum(e.dir for e in self.all)
+        right = f"{d} dirs  {len(self.all) - d} files  .:{'on' if self.hidden else 'off'}  sort:{self.sort}"
+        if w < 70:
+            right = f"{d}d {len(self.all) - d}f"
+        self.put(0, 2, "PHOSPHOR", curses.A_BOLD)
+        self.put(0, 12, fit_left(tilde(clean(self.cwd)), w - 15 - width(right)))
+        self.put(0, w - 1 - width(right), right, dim)
+
+        # list
+        box = w >= 64 or self.reading
+        bx = w - (w // 2 if w >= 100 else max(28, w * 2 // 5)) if w >= 64 else 0 if self.reading else w
+        rows, y0 = h - 3, 1
+        if self.cur < self.top:
+            self.top = self.cur
+        if self.cur >= self.top + rows:
+            self.top = self.cur - rows + 1
+        self.top = max(0, min(self.top, len(self.items) - rows))
+        lw = bx - 2
+        if lw < 0:
+            rows = 0                               # reading takes the whole of a narrow window
+        if not self.items:
+            self.put(y0 + 1, 4, "nothing matches" if self.find else "empty folder", dim)
+        cut = set(self.clip[1]) if self.clip and self.clip[0] == "move" else ()
+        for i, e in enumerate(self.items[self.top:self.top + rows]):
+            y, sel, mark = y0 + i, self.top + i == self.cur, e.path in self.marked
+            attr = self.c["mark"] if mark else dim if e.locked or e.path in cut else self.c["dir"] if e.dir else 0
+            size = "" if e.dir else human(e.st.st_size)
+            if mark:
+                self.put(y, 2, "*", attr)
+            elif e.locked:
+                self.put(y, 2, "x", dim)
+            name = fit(e.label, lw - 14)
+            self.put(y, 4, name, attr | (curses.A_REVERSE | curses.A_BOLD if sel else 0))
+            self.put(y, lw - 1 - len(size), size, dim)
+
+        # preview box
+        self.sync_view()
+        area = None
+        if box:
+            iw, bottom, v = w - bx - 2, h - 2, self.view
+            edge = self.c["mark"] if self.reading else dim
+            pos = f" {self.cur + 1}/{len(self.items)} " if self.items else " 0/0 "
+            title = f"- {fit(self.here.label, iw - len(pos) - 5)} " if self.here else "-"
+            for y in range(2, bottom):
+                self.put(y, bx, "|", edge)
+                self.put(y, w - 1, "|", edge)
+            info, hint, vw, vh = "", "", iw - 2, max(0, bottom - 5)
+            if v and vh and vw > 0:
+                info = self.put_view(5, bx + 2, vw, vh)
+                if v.kind in ("picture", "video"):
+                    area = (5, bx + 2, vw, vh)
+                    hint = " playing, no sound " if v.kind == "video" and self.media and self.media.frame else ""
+                elif v.kind != "note" and (v.top or v.sub or v.more(vw, vh)):
+                    hint = " read only " if self.reading else " Tab: read  J/K: scroll "
+            self.put(1, bx, "+" + title + "-" * (iw - width(title) - len(pos) - 1) + pos + "-+", edge)
+            if v:
+                self.put(2, bx + 2, info, dim, vw)
+                self.put(3, bx + 2, "mod " + when(v.entry.st.st_mtime), dim, vw)
+            if bottom > 5:
+                self.put(4, bx, "|" + "-" * iw + "|", edge)
+            hint = hint if len(hint) < iw - 2 else ""
+            self.put(bottom, bx, "+-" + hint + "-" * (iw - 1 - len(hint)) + "+", edge)
+
+        self.footer(h, w)
+        shown = self.media.frame if area and self.media else None
+        if self.painted and (not shown or area != self.area):
+            self.unpaint()
+        self.area = area
+        s.refresh()
+        self.paint(area)
+
+    def footer(self, h, w):
+        dim, y = self.c["dim"], h - 1
+        if self.prompt:
+            label, text, cur = self.prompt
+            label = fit(label, w - 6) if text or cur else label
+            room = max(4, w - 5 - width(label))
+            start = 0
+            while width(clean(text[start:cur])) >= room:
+                start += 1
+            self.put(y, 2, label, self.c["mark"])
+            x = 2 + width(label)
+            self.put(y, x, clean(text[start:]), 0, room)
+            at = clean(text[cur:cur + 1]) or " "
+            self.put(y, x + width(clean(text[start:cur])), at, curses.A_REVERSE)
+            return
+        right = "?:help"
+        self.put(y, w - 2 - len(right), right, dim)
+        room = w - 6 - len(right)
+        e = self.here
+        if self.job:
+            text, attr = self.job.status(), self.c["ok"]
+        elif self.msg:
+            text, attr = self.msg, self.c["bad"] if self.bad else self.c["ok"]
+        elif self.reading:
+            text, attr = "reading: W/S scroll, PgUp/PgDn, Home/End, Tab or A goes back", self.c["mark"]
+        elif self.marked:
+            text, attr = f"{len(self.marked)} selected", self.c["mark"]
+        elif self.find:
+            text, attr = f"find: {clean(self.find)}  {len(self.items)} found  (Esc clears)", self.c["mark"]
+        elif e:
+            text, attr = f"{stat.filemode(e.lst.st_mode)} {owner(e.lst)}  {human(e.st.st_size)}  {when(e.st.st_mtime)}", dim
+            if e.link:
+                try:
+                    text += "  -> " + clean(os.readlink(e.path))
+                except OSError:
+                    pass
+        else:
+            return
+        self.put(y, 2, text, attr, room)
+
+    def help(self):
+        self.stop_media()
+        self.unpaint()
+        while True:
+            self.scr.erase()
+            self.put(0, 2, f"Null File Phosphor {VERSION}  keys", curses.A_BOLD)
+            for i, (k, t) in enumerate(HELP):
+                self.put(2 + i, 4, k, self.c["dir"])
+                self.put(2 + i, 25, t)
+            self.put(self.scr.getmaxyx()[0] - 1, 2, "any key goes back", self.c["dim"])
+            self.scr.refresh()
+            k = self.raw_key()
+            if k is not None and k != curses.KEY_RESIZE:
+                return
+
+    # --- input ---
+    def raw_key(self):
+        moving = self.view and (self.view.kind == "video" or self.view.kind == "picture" and
+                                not (self.media and (self.media.frame or self.media.error)))
+        self.scr.timeout(50 if moving else 150 if self.job else 1000)
+        try:
+            k = self.scr.get_wch()
+            if k != "\x1b":
+                return k
+        except curses.error:
+            return None                            # nothing pressed
+        except KeyboardInterrupt:
+            return "\x1b"
+        self.scr.timeout(25)                       # Esc alone, or the start of a key code?
+        seq = ""
+        try:
+            while len(seq) < 16:
+                c = self.scr.get_wch()
+                if not isinstance(c, str):
+                    return c
+                seq += c
+                if len(seq) > 1 and "@" <= c <= "~":
+                    break
+        except (curses.error, KeyboardInterrupt):
+            pass
+        return ESCAPES.get(seq) if seq else "\x1b"  # unknown codes do nothing
+
+    def tick(self):
+        if self.job and self.job.finished:
+            job, self.job = self.job, None
+            here = job.last and os.path.dirname(job.last) == self.cwd
+            self.load(os.path.basename(job.last) if here else None)
+            self.say(*job.result())
+        elif not self.job:
+            try:
+                changed = os.stat(self.cwd).st_mtime_ns != self.stamp
+                e = self.here
+                if e and not changed and self.view and self.view.kind in ("text", "raw"):
+                    st = os.stat(e.path)           # a log that's still being written
+                    changed = (st.st_mtime_ns, st.st_size) != (e.st.st_mtime_ns, e.st.st_size)
+            except OSError:
+                changed = True
+            if changed:
+                self.load()
+
+    def key(self):
+        """Draw, then wait for a key. None means nothing useful was pressed."""
+        self.draw()
+        k = self.raw_key()
+        self.tick()
+        return None if k == curses.KEY_RESIZE else k
+
+    def ask(self, label, text, live=None):
+        """One-line text input in the footer. Enter returns it, Esc returns None."""
+        cur = len(text)
+        while True:
+            self.prompt = (label, text, cur)
+            k = self.key()
+            old = text
+            if k is None:
+                continue
+            if k in ("\n", "\r", curses.KEY_ENTER, "\x1b"):
+                self.prompt = None
+                return None if k == "\x1b" else text
+            if k in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                if cur:
+                    text, cur = text[:cur - 1] + text[cur:], cur - 1
+            elif k == curses.KEY_DC:
+                text = text[:cur] + text[cur + 1:]
+            elif k == "\x15":                      # Ctrl+U
+                text, cur = text[cur:], 0
+            elif k == curses.KEY_LEFT:
+                cur = max(0, cur - 1)
+            elif k == curses.KEY_RIGHT:
+                cur = min(len(text), cur + 1)
+            elif k == curses.KEY_HOME:
+                cur = 0
+            elif k == curses.KEY_END:
+                cur = len(text)
+            elif live and k in (curses.KEY_UP, curses.KEY_DOWN):
+                self.move(-1 if k == curses.KEY_UP else 1)
+            elif isinstance(k, str) and k.isprintable():
+                text, cur = text[:cur] + k + text[cur:], cur + 1
+            if live and text != old:
+                live(text)
+
+    def set_find(self, text):
+        focus = self.here.name if self.here else None
+        self.find = text
+        self.cur = 0
+        self.apply_find(focus)
+
+    def move(self, n):
+        self.cur = max(0, min(len(self.items) - 1, self.cur + n))
+
+    def read_key(self, k):
+        """Keys while reading the preview. Nothing here can change the file."""
+        v, (w, h) = self.view, self.pane
+        if k in ("w", "k", curses.KEY_UP):
+            v.scroll(-1, w, h)
+        elif k in ("s", "j", "\n", "\r", curses.KEY_DOWN, curses.KEY_ENTER):
+            v.scroll(1, w, h)
+        elif k in (" ", curses.KEY_NPAGE):
+            v.scroll(max(1, h - 1), w, h)
+        elif k == curses.KEY_PPAGE:
+            v.scroll(1 - max(2, h), w, h)
+        elif k == curses.KEY_HOME:
+            v.top = v.sub = 0
+        elif k == curses.KEY_END:
+            v.end(w, h)
+        elif k in ("q", "?"):
+            return False                           # these work as usual
+        else:
+            if k in ("\t", "a", "\x1b", "\x7f", "\b", curses.KEY_LEFT, curses.KEY_BACKSPACE):
+                self.reading = False
+        return True
+
+    def run(self):
+        busy = "one job at a time: wait, or press Esc to stop it"
+        while True:
+            k = self.key()
+            if k is None:
+                continue
+            self.msg = ""
+            if isinstance(k, str):
+                k = k.lower()                      # Caps Lock doesn't matter
+            page = max(1, self.scr.getmaxyx()[0] - 4)
+            if self.reading and self.read_key(k):
+                continue
+            if k in ("w", curses.KEY_UP):
+                self.move(-1)
+            elif k in ("s", curses.KEY_DOWN):
+                self.move(1)
+            elif k in ("d", "\n", "\r", curses.KEY_RIGHT, curses.KEY_ENTER):
+                self.open()
+            elif k in ("a", "\x7f", "\b", curses.KEY_LEFT, curses.KEY_BACKSPACE):
+                self.up()
+            elif k == curses.KEY_PPAGE:
+                self.move(-page)
+            elif k == curses.KEY_NPAGE:
+                self.move(page)
+            elif k == curses.KEY_HOME:
+                self.cur = 0
+            elif k == curses.KEY_END:
+                self.move(len(self.items))
+            elif k == "\t":
+                if self.view and self.view.kind in ("text", "raw", "dir") and len(self.view):
+                    self.reading = True
+                elif self.here:
+                    self.say("nothing to scroll here", True)
+            elif k in ("j", "k") and self.view:
+                self.view.scroll(3 if k == "j" else -3, *self.pane)
+            elif k == "p":
+                self.media_on = not self.media_on
+                self.say(f"pictures and video {'on' if self.media_on else 'off'}")
+            elif k == "~":
+                self.go(os.path.expanduser("~"))
+            elif k == "/":
+                if self.ask("find: ", self.find, self.set_find) is None:
+                    self.set_find("")
+            elif k == " " and self.here:
+                self.marked ^= {self.here.path}
+                self.move(1)
+            elif k in ("c", "x") and self.here:
+                t = self.targets()
+                self.clip = ("copy" if k == "c" else "move", t)
+                self.marked = set()
+                self.say(f"{'copy' if k == 'c' else 'cut'} {len(t)} item{'s' * (len(t) != 1)}: press V where you want it")
+            elif k in ("v", "r", curses.KEY_DC) and self.job:
+                self.say(busy, True)
+            elif k == "v":
+                self.paste()
+            elif k == "r":
+                self.rename()
+            elif k == "n":
+                self.new_folder()
+            elif k == curses.KEY_DC:
+                self.trash()
+            elif k == ".":
+                self.hidden = not self.hidden
+                self.load()
+            elif k == "o":
+                self.sort = SORTS[(SORTS.index(self.sort) + 1) % len(SORTS)]
+                self.load()
+            elif k == "?":
+                self.help()
+            elif k == "\x1b":
+                if self.job:
+                    self.job.stop = True
+                else:
+                    self.marked = set()
+                    self.set_find("")
+            elif k == "q":
+                if self.job:
+                    self.prompt = ("a job is still running. Stop it and quit? (y/n) ", "", 0)
+                    while (a := self.key()) is None and self.job:
+                        pass
+                    self.prompt = None
+                    if self.job and a not in ("y", "Y"):
+                        continue
+                    if self.job:
+                        self.job.stop = True
+                        self.job.join()            # lets it remove a half-finished copy
+                return self.cwd
+
+def owner(st):
+    try:
+        u = pwd.getpwuid(st.st_uid).pw_name
+    except KeyError:
+        u = str(st.st_uid)
+    try:
+        g = grp.getgrgid(st.st_gid).gr_name
+    except KeyError:
+        g = str(st.st_gid)
+    return f"{u} {g}"
+
+def main():
+    args, cwd_file = sys.argv[1:], None
+    if args[:1] == ["--shell-init"]:
+        return print(SHELL_INIT)
+    if args[:1] == ["--version"]:
+        return print(f"Null File Phosphor {VERSION}")
+    if args[:1] == ["--cwd-file"] and len(args) > 1:
+        cwd_file, args = args[1], args[2:]
+        if args and args[0] in ("--version", "--shell-init"):
+            return print(SHELL_INIT if args[0] == "--shell-init" else f"Null File Phosphor {VERSION}")
+    if args[:1] == ["--"]:
+        args = args[1:]
+    elif args and args[0].startswith("-"):
+        print(__doc__.strip())
+        return 0 if args[0] in ("-h", "--help") else 2
+    path = os.path.abspath(args[0]) if args else os.environ.get("PWD", "")
+    try:                                           # keep the path you typed through symlinks
+        if not args and not os.path.samefile(path, "."):
+            path = os.getcwd()
+    except OSError:
+        path = path if args else os.path.expanduser("~")
+    if not os.path.isdir(path):
+        print(f"nf: not a folder: {clean(path)}", file=sys.stderr)
+        return 1
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("nf: needs a terminal", file=sys.stderr)
+        return 1
+    locale.setlocale(locale.LC_ALL, "")
+    curses.set_escdelay(25)
+    try:
+        def start(scr):
+            app = App(scr, os.path.normpath(path))
+            try:
+                return app.run()
+            finally:
+                app.stop_media()
+        last = curses.wrapper(start)
+    except curses.error as e:
+        print(f"nf: terminal problem: {e} (TERM={os.environ.get('TERM')})", file=sys.stderr)
+        return 1
+    if cwd_file:
+        with open(cwd_file, "wb") as f:
+            f.write(os.fsencode(last))
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except locale.Error:
+        sys.exit("nf: this system's locale isn't set up (try LC_ALL=C.UTF-8 nf)")

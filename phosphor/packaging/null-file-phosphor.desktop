@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Null File Phosphor
+GenericName=Terminal File Manager
+Comment=Browse files from the keyboard
+Exec=nf
+Icon=null-file-phosphor
+Terminal=true
+Categories=System;FileTools;FileManager;ConsoleOnly;
+Keywords=files;folders;terminal;

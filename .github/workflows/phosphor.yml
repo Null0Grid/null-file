@@ -1,0 +1,36 @@
+name: Phosphor
+
+# Tests and packages Null File Phosphor, the terminal type (phosphor/).
+# Neon has its own workflows and isn't touched by this one.
+
+on:
+  push:
+    branches: [main]
+    paths: ["phosphor/**", ".github/workflows/phosphor.yml"]
+  pull_request:
+    paths: ["phosphor/**", ".github/workflows/phosphor.yml"]
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: phosphor
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # package dates come from the last commit to phosphor/
+      - run: sudo apt-get update && sudo apt-get install -y tmux rpm ffmpeg
+      - run: tests/keys.sh
+      - run: packaging/build.sh
+      - name: The .deb installs, runs and removes cleanly
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          nf --version
+          sudo apt-get remove -y null-file-phosphor
+          test ! -e /usr/bin/nf
